@@ -1,14 +1,12 @@
-// 阶段 2：原生播放循环（不是套壳）
+// 阶段 2：原生播放引擎（v4 加固版）
 //
-// 设计要点：
-//  1. 原生自己轮询 /api/status，发现"有直播会话且没暂停"就接管播放；
-//  2. 每次 POST /api/sessions/:id/next 拿下一段音频 URL，用 AVPlayer 播，播完再取；
-//     —— 弹幕回复就是 next 返回的另一段（kind=reply），天然按顺序插进来；
-//  3. AVAudioSession(.playback) + UIBackgroundModes=audio，所以锁屏/切后台循环不会停；
-//  4. 锁屏和控制中心显示「云声助播 · 直播中」，支持暂停/继续。
-//
-// 网页侧只负责 UI：开播/停播/改话术。为避免双份声音，网页的播放循环在检测到
-// window.__xcNativeAudio 时会自行让位（见 pages-feedback-feedback 的补丁）。
+// 相对 v3 补的稳定性：
+//   1. 电话/其他 App 打断后自动恢复播放（interruption / route change）；
+//   2. 单段音频加载失败自动重试（失败 2 次才跳过，不会整条链停住）；
+//   3. 锁屏遥控按钮只注册一次（v3 每次播放都加，会重复触发）；
+//   4. 看门狗：45 秒没有任何进展就重新拉取，防止卡死；
+//   5. 401 时丢弃缓存的 token，回网页重新取，自动恢复；
+//   6. 网页"让位"标记只在需要时补打，不再每 3 秒都执行 JS。
 
 import UIKit
 import Capacitor
@@ -20,17 +18,27 @@ final class XCNativeAudio: NSObject {
     static let shared = XCNativeAudio()
 
     private var player: AVPlayer?
+    private var currentItem: AVPlayerItem?
     private var pollTimer: Timer?
-    private var lastItemId: String?
-    private var currentSession: String?
-    private var base: String = ""
-    private var token: String = ""
-    private var playing = false
+    private var watchdog: Timer?
 
-    // MARK: - 启动
+    private var base = ""
+    private var token = ""
+    private var currentSession: String?
+    private var lastItemId: String?
+    private var currentURL: String?
+    private var retryCount = 0
+
+    private var playing = false
+    private var remoteConfigured = false
+    private var lastProgressAt = Date()
+    private var lastFlagAt = Date.distantPast
+
+    // MARK: - 生命周期
 
     func boot() {
         configureSession()
+        observeSystemEvents()
         startPolling()
     }
 
@@ -44,39 +52,89 @@ final class XCNativeAudio: NSObject {
         }
     }
 
-    /// 回前台后强制重新从网页取一次登录信息（可能刚重新登录过）
-    func invalidateCredentials() {
-        base = ""
-        token = ""
+    private func observeSystemEvents() {
+        let c = NotificationCenter.default
+        // 来电 / 闹钟 / 其他 App 抢占
+        c.addObserver(self, selector: #selector(handleInterruption(_:)),
+                      name: AVAudioSession.interruptionNotification, object: nil)
+        // 拔耳机、切蓝牙
+        c.addObserver(self, selector: #selector(handleRouteChange(_:)),
+                      name: AVAudioSession.routeChangeNotification, object: nil)
+        // 单段播放失败
+        c.addObserver(self, selector: #selector(handleItemFailed(_:)),
+                      name: .AVPlayerItemFailedToPlayToEndTime, object: nil)
     }
 
-    // MARK: - 轮询服务端状态（谁是权威：服务端）
+    @objc private func handleInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        switch type {
+        case .began:
+            player?.pause()
+        case .ended:
+            let opts = (info[AVAudioSessionInterruptionOptionKey] as? UInt).map {
+                AVAudioSession.InterruptionOptions(rawValue: $0)
+            }
+            if opts?.contains(.shouldResume) ?? true {
+                try? AVAudioSession.sharedInstance().setActive(true)
+                player?.play()
+                lastProgressAt = Date()
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    @objc private func handleRouteChange(_ note: Notification) {
+        // 设备切换后如果还在播放态，确保继续出声
+        if playing, player?.rate == 0 {
+            try? AVAudioSession.sharedInstance().setActive(true)
+            player?.play()
+        }
+    }
+
+    @objc private func handleItemFailed(_ note: Notification) {
+        guard playing else { return }
+        retryCurrent()
+    }
+
+    // MARK: - 轮询服务端（服务端是权威）
 
     private func startPolling() {
         guard pollTimer == nil else { return }
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.sync()
+        }
+        watchdog = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            self?.checkStall()
         }
     }
 
     private func sync() {
-        // 每次轮询都重新打标记：网页刷新（登录跳转）后 window 会重置，标记会丢，
-        // 丢了网页就会自己播，和原生形成双份声音。
-        if let webView = Self.findWebView() {
-            DispatchQueue.main.async {
-                webView.evaluateJavaScript("window.__xcNativeAudio = true;", completionHandler: nil)
+        ensureWebYields()
+        if base.isEmpty || token.isEmpty {
+            readStorage { [weak self] b, t in
+                guard let self, let b, let t, !b.isEmpty, !t.isEmpty else { return }
+                self.base = b
+                self.token = t
+                self.fetchStatus()
             }
-        }
-        if !base.isEmpty, !token.isEmpty { fetchStatus(); return }
-        readStorage { [weak self] base, token in
-            guard let self, let base, let token, !base.isEmpty, !token.isEmpty else { return }
-            self.base = base
-            self.token = token
-            self.fetchStatus()
+        } else {
+            fetchStatus()
         }
     }
 
-    /// 从 WKWebView 的 localStorage 里取登录信息（只在登录后才有）
+    /// 让网页让位（网页那边检测到 window.__xcNativeAudio 就不自己播了）
+    private func ensureWebYields() {
+        guard Date().timeIntervalSince(lastFlagAt) > 20 else { return }
+        guard let webView = Self.findWebView() else { return }
+        lastFlagAt = Date()
+        DispatchQueue.main.async {
+            webView.evaluateJavaScript("window.__xcNativeAudio = true;", completionHandler: nil)
+        }
+    }
+
     private func readStorage(_ done: @escaping (String?, String?) -> Void) {
         guard let webView = Self.findWebView() else { return done(nil, nil) }
         let js = """
@@ -94,15 +152,15 @@ final class XCNativeAudio: NSObject {
     }
 
     private func fetchStatus() {
-        request(path: "/api/status", method: "GET", body: nil) { [weak self] obj in
+        request(path: "/api/status", method: "GET", body: nil) { [weak self] code, obj in
             guard let self else { return }
+            if code == 401 { self.base = ""; self.token = ""; return }
             let sessions = (obj?["sessions"] as? [[String: Any]]) ?? []
             guard let live = sessions.first, let id = live["id"] as? String else {
                 self.stopPlayback()
                 return
             }
-            let paused = (live["paused"] as? Bool) ?? false
-            if paused {
+            if (live["paused"] as? Bool) ?? false {
                 self.stopPlayback()
             } else if self.currentSession != id || !self.playing {
                 self.begin(sessionId: id)
@@ -115,8 +173,13 @@ final class XCNativeAudio: NSObject {
     private func begin(sessionId: String) {
         currentSession = sessionId
         lastItemId = nil
+        retryCount = 0
         playing = true
-        updateNowPlaying(live: true)
+        lastProgressAt = Date()
+        DispatchQueue.main.async {
+            self.setupRemoteCommands()
+            self.updateNowPlaying()
+        }
         playNext()
     }
 
@@ -125,15 +188,16 @@ final class XCNativeAudio: NSObject {
         var body: [String: Any] = [:]
         if let ack = lastItemId { body["ack"] = ack }
         let data = try? JSONSerialization.data(withJSONObject: body)
-        request(path: "/api/sessions/\(sid)/next", method: "POST", body: data) { [weak self] obj in
+        request(path: "/api/sessions/\(sid)/next", method: "POST", body: data) { [weak self] code, obj in
             guard let self, self.playing else { return }
+            if code == 401 { self.base = ""; self.token = ""; return }
             guard let item = obj?["item"] as? [String: Any],
                   let path = item["url"] as? String else {
-                // 没有可播内容（在生成中），稍后再试
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.playNext() }
                 return
             }
             self.lastItemId = item["id"] as? String
+            self.retryCount = 0
             let url = path.hasPrefix("http") ? path : self.base + path
             DispatchQueue.main.async { self.play(url: url) }
         }
@@ -141,19 +205,41 @@ final class XCNativeAudio: NSObject {
 
     private func play(url: String) {
         guard let u = URL(string: url) else { return }
+        currentURL = url
         let item = AVPlayerItem(url: u)
+        currentItem = item
         if player == nil {
             player = AVPlayer(playerItem: item)
         } else {
             player?.replaceCurrentItem(with: item)
         }
-        NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
-        ) { [weak self] _ in
-            self?.playNext()
-        }
         player?.play()
-        updateNowPlaying(live: true)
+        lastProgressAt = Date()
+        updateNowPlaying()
+    }
+
+    /// 当前段失败：重试 2 次，仍失败就跳过，保证整条链不断
+    private func retryCurrent() {
+        guard playing, let url = currentURL else { return }
+        if retryCount < 2 {
+            retryCount += 1
+            NSLog("[xc] 重试第 \(retryCount) 次: \(url)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.play(url: url) }
+        } else {
+            retryCount = 0
+            playNext()
+        }
+    }
+
+    /// 看门狗：长时间没有任何进展视为卡死
+    private func checkStall() {
+        guard playing, player != nil else { return }
+        let idle = Date().timeIntervalSince(lastProgressAt)
+        if idle > 45, player?.rate == 0 {
+            NSLog("[xc] 看门狗触发，重新拉取")
+            lastProgressAt = Date()
+            retryCurrent()
+        }
     }
 
     private func stopPlayback() {
@@ -161,60 +247,75 @@ final class XCNativeAudio: NSObject {
         playing = false
         currentSession = nil
         lastItemId = nil
+        currentURL = nil
         player?.pause()
         player = nil
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        currentItem = nil
+        DispatchQueue.main.async {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        }
     }
 
     // MARK: - 网络
 
-    private func request(path: String, method: String, body: Data?, done: @escaping ([String: Any]?) -> Void) {
-        guard let url = URL(string: base + path) else { return done(nil) }
+    private func request(path: String, method: String, body: Data?,
+                         done: @escaping (Int, [String: Any]?) -> Void) {
+        guard let url = URL(string: base + path) else { return done(-1, nil) }
         var req = URLRequest(url: url)
         req.httpMethod = method
+        req.timeoutInterval = 20
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         if body != nil {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = body
         }
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            guard let data,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return done(nil)
-            }
-            done(obj)
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            var obj: [String: Any]?
+            if let data { obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] }
+            if code == 200 { self.markProgress() }
+            done(code, obj)
         }.resume()
     }
 
-    // MARK: - 锁屏 / 控制中心
+    private func markProgress() {
+        DispatchQueue.main.async { self.lastProgressAt = Date() }
+    }
 
-    private func updateNowPlaying(live: Bool) {
-        var info: [String: Any] = [:]
-        info[MPMediaItemPropertyTitle] = "云声助播"
-        info[MPMediaItemPropertyArtist] = live ? "直播中" : ""
-        info[MPNowPlayingInfoPropertyIsLiveStream] = live
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    // MARK: - 锁屏
 
+    private func setupRemoteCommands() {
+        guard !remoteConfigured else { return }
+        remoteConfigured = true
+        UIApplication.shared.beginReceivingRemoteControlEvents()
         let c = MPRemoteCommandCenter.shared()
-        c.playCommand.addTarget { [weak self] _ in
-            self?.player?.play()
-            return .success
-        }
-        c.pauseCommand.addTarget { [weak self] _ in
-            self?.player?.pause()
+        c.playCommand.addTarget { [weak self] _ in self?.player?.play(); return .success }
+        c.pauseCommand.addTarget { [weak self] _ in self?.player?.pause(); return .success }
+        c.togglePlayPauseCommand.addTarget { [weak self] _ in
+            guard let p = self?.player else { return .commandFailed }
+            if p.rate == 0 { p.play() } else { p.pause() }
             return .success
         }
     }
 
-    // MARK: - 找到 Capacitor 的 WebView
+    private func updateNowPlaying() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.updateNowPlaying() }
+            return
+        }
+        var info: [String: Any] = [:]
+        info[MPMediaItemPropertyTitle] = "云声助播"
+        info[MPMediaItemPropertyArtist] = "直播中"
+        info[MPNowPlayingInfoPropertyIsLiveStream] = true
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    // MARK: - 找 WebView
 
     static func findWebView() -> WKWebView? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         for scene in scenes {
             for w in scene.windows {
-                if let bridge = w.rootViewController as? CAPBridgeViewController {
-                    return bridge.webView
-                }
                 if let v = findWebView(in: w.rootViewController) { return v }
             }
         }
@@ -227,7 +328,7 @@ final class XCNativeAudio: NSObject {
         for child in vc.children {
             if let v = findWebView(in: child) { return v }
         }
-        if let presented = vc.presentedViewController, let v = findWebView(in: presented) { return v }
+        if let p = vc.presentedViewController, let v = findWebView(in: p) { return v }
         return nil
     }
 }
@@ -240,19 +341,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         XCNativeAudio.shared.boot()
-        // 给网页暴露一个标记：有原生播放时，网页自己不再播放，避免双份声音
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            if let webView = XCNativeAudio.findWebView() {
-                webView.evaluateJavaScript("window.__xcNativeAudio = true;", completionHandler: nil)
-            }
-        }
         return true
-    }
-
-    func applicationWillEnterForeground(_ application: UIApplication) {
-        XCNativeAudio.shared.invalidateCredentials()
-        if let webView = XCNativeAudio.findWebView() {
-            webView.evaluateJavaScript("window.__xcNativeAudio = true;", completionHandler: nil)
-        }
     }
 }
