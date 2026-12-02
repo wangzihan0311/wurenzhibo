@@ -1,0 +1,14 @@
+{
+  "appId": "top.jwzt.xingchen",
+  "appName": "云声助播",
+  "webDir": "www",
+  "server": {
+    "url": "http://47.104.107.102/xingchen/login",
+    "cleartext": true
+  },
+  "ios": {
+    "contentInset": "never",
+    "limitsNavigationsToAppBoundDomains": false,
+    "backgroundColor": "#0b1220"
+  }
+}
