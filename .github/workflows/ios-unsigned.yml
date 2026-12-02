@@ -21,6 +21,11 @@ jobs:
           npx cap sync ios
           cd ios/App && pod install
 
+      - name: 接入原生播放（覆盖 AppDelegate）
+        run: |
+          cp phase2-platform/AppDelegate.swift ios/App/App/AppDelegate.swift
+          echo '--- 已覆盖 ---'
+          grep -n 'XCNativeAudio' ios/App/App/AppDelegate.swift | head -3
       - name: 写入后台音频 / ATS / 麦克风配置
         run: |
           PLIST=ios/App/App/Info.plist
