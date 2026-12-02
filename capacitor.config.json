@@ -3,8 +3,9 @@
   "appName": "云声助播",
   "webDir": "www",
   "server": {
-    "url": "http://47.104.107.102/xingchen/login",
-    "cleartext": true
+    "url": "http://47.104.107.102/xingchen/",
+    "cleartext": true,
+    "allowNavigation": ["47.104.107.102"]
   },
   "ios": {
     "contentInset": "never",
