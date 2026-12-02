@@ -44,6 +44,12 @@ final class XCNativeAudio: NSObject {
         }
     }
 
+    /// 回前台后强制重新从网页取一次登录信息（可能刚重新登录过）
+    func invalidateCredentials() {
+        base = ""
+        token = ""
+    }
+
     // MARK: - 轮询服务端状态（谁是权威：服务端）
 
     private func startPolling() {
@@ -54,6 +60,14 @@ final class XCNativeAudio: NSObject {
     }
 
     private func sync() {
+        // 每次轮询都重新打标记：网页刷新（登录跳转）后 window 会重置，标记会丢，
+        // 丢了网页就会自己播，和原生形成双份声音。
+        if let webView = Self.findWebView() {
+            DispatchQueue.main.async {
+                webView.evaluateJavaScript("window.__xcNativeAudio = true;", completionHandler: nil)
+            }
+        }
+        if !base.isEmpty, !token.isEmpty { fetchStatus(); return }
         readStorage { [weak self] base, token in
             guard let self, let base, let token, !base.isEmpty, !token.isEmpty else { return }
             self.base = base
@@ -236,6 +250,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func applicationWillEnterForeground(_ application: UIApplication) {
+        XCNativeAudio.shared.invalidateCredentials()
         if let webView = XCNativeAudio.findWebView() {
             webView.evaluateJavaScript("window.__xcNativeAudio = true;", completionHandler: nil)
         }
