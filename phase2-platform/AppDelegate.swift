@@ -95,6 +95,8 @@ final class XCNativeAudio: NSObject {
     }
 
     @objc private func handleItemFailed(_ note: Notification) {
+        let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription ?? "?"
+        log("item failed: \(err)")
         guard playing else { return }
         retryCurrent()
     }
@@ -118,6 +120,7 @@ final class XCNativeAudio: NSObject {
                 guard let self, let b, let t, !b.isEmpty, !t.isEmpty else { return }
                 self.base = b
                 self.token = t
+                self.log("token ok")
                 self.fetchStatus()
             }
         } else {
@@ -156,6 +159,7 @@ final class XCNativeAudio: NSObject {
             guard let self else { return }
             if code == 401 { self.base = ""; self.token = ""; return }
             let sessions = (obj?["sessions"] as? [[String: Any]]) ?? []
+            self.log("status code=\(code) sessions=\(sessions.count)")
             guard let live = sessions.first, let id = live["id"] as? String else {
                 self.stopPlayback()
                 return
@@ -176,6 +180,7 @@ final class XCNativeAudio: NSObject {
         retryCount = 0
         playing = true
         lastProgressAt = Date()
+        self.log("begin session=\(sessionId)")
         DispatchQueue.main.async {
             self.setupRemoteCommands()
             self.updateNowPlaying()
@@ -197,6 +202,7 @@ final class XCNativeAudio: NSObject {
                 return
             }
             self.lastItemId = item["id"] as? String
+            self.log("next ok code=\(code)")
             self.retryCount = 0
             let url = path.hasPrefix("http") ? path : self.base + path
             DispatchQueue.main.async { self.play(url: url) }
@@ -215,6 +221,7 @@ final class XCNativeAudio: NSObject {
         }
         player?.play()
         lastProgressAt = Date()
+        self.log("play url=\(url.suffix(36))")
         updateNowPlaying()
     }
 
@@ -254,6 +261,19 @@ final class XCNativeAudio: NSObject {
         DispatchQueue.main.async {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         }
+    }
+
+    // MARK: - 诊断日志（发到服务端，便于排查播放链路）
+
+    func log(_ msg: String) {
+        guard !base.isEmpty, let url = URL(string: base + "/xc-log") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 8
+        let payload: [String: Any] = ["t": Date().timeIntervalSince1970, "msg": String(msg.prefix(300))]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        URLSession.shared.dataTask(with: req).resume()
     }
 
     // MARK: - 网络
