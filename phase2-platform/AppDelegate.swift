@@ -238,7 +238,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     }
 
     /// 预取队列是否就绪
-    private func takeBuffered() -> (String, Data)? {
+    private func takeBuffered() -> (id: String, data: Data)? {
         guard let b = buffered else { return nil }
         buffered = nil
         return b
