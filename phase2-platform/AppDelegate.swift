@@ -1,47 +1,49 @@
-// 阶段 2：原生播放引擎（v4 加固版）
+// 阶段 2 v8：原生播放核心（AVAudioPlayer + 主动下载，替换 AVPlayer 流式播放）
 //
-// 相对 v3 补的稳定性：
-//   1. 电话/其他 App 打断后自动恢复播放（interruption / route change）；
-//   2. 单段音频加载失败自动重试（失败 2 次才跳过，不会整条链停住）；
-//   3. 锁屏遥控按钮只注册一次（v3 每次播放都加，会重复触发）；
-//   4. 看门狗：45 秒没有任何进展就重新拉取，防止卡死；
-//   5. 401 时丢弃缓存的 token，回网页重新取，自动恢复；
-//   6. 网页"让位"标记只在需要时补打，不再每 3 秒都执行 JS。
+// 为什么换：
+//   v6/v7 用 AVPlayer 边下边播，实测「播完一段后卡住、系统不回调结束」，
+//   http 分段 + 音频会话被网页抢夺时都会出现。改成：
+//     1. 用 URLSession 把整段音频下发到内存（每段约 100~200KB）；
+//     2. 用 AVAudioPlayer 播（有可靠的 didFinishPlaying 回调、duration 确定）；
+//     3. 三段式保护：didFinish 回调 + 3 秒进度检查 + 25 秒看门狗，任一条都能推进；
+//     4. 每次播放前重新激活音频会话；来电/耳机切换后自动恢复。
+//
+// 网页侧：检测到 window.__xcNativeAudio 就不再自己播、不再暂停/删除会话。
 
 import UIKit
 import Capacitor
 import AVFoundation
 import MediaPlayer
 
-final class XCNativeAudio: NSObject {
+final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
 
     static let shared = XCNativeAudio()
 
-    private var player: AVPlayer?
-    private var currentItem: AVPlayerItem?
+    private var player: AVAudioPlayer?
     private var pollTimer: Timer?
-    private var watchdog: Timer?
-    private var progressTimer: Timer?
+    private var tickTimer: Timer?
 
     private var base = ""
     private var token = ""
     private var currentSession: String?
     private var lastItemId: String?
     private var currentURL: String?
-    private var retryCount = 0
 
     private var playing = false
+    private var loading = false
+    private var retryCount = 0
     private var remoteConfigured = false
     private var lastProgressAt = Date()
     private var lastFlagAt = Date.distantPast
     private var lastPaused = false
 
-    // MARK: - 生命周期
+    // MARK: - 启动
 
     func boot() {
         configureSession()
         observeSystemEvents()
-        startPolling()
+        startTimers()
+        log("boot")
     }
 
     private func configureSession() {
@@ -50,103 +52,48 @@ final class XCNativeAudio: NSObject {
             try s.setCategory(.playback, mode: .default, options: [])
             try s.setActive(true)
         } catch {
-            NSLog("[xc] audio session 失败: \(error)")
+            log("session error \(error.localizedDescription)")
         }
     }
 
     private func observeSystemEvents() {
         let c = NotificationCenter.default
-        // 来电 / 闹钟 / 其他 App 抢占
         c.addObserver(self, selector: #selector(handleInterruption(_:)),
                       name: AVAudioSession.interruptionNotification, object: nil)
-        // 拔耳机、切蓝牙
         c.addObserver(self, selector: #selector(handleRouteChange(_:)),
                       name: AVAudioSession.routeChangeNotification, object: nil)
-        // 单段播放失败
-        c.addObserver(self, selector: #selector(handleItemFailed(_:)),
-                      name: .AVPlayerItemFailedToPlayToEndTime, object: nil)
     }
 
     @objc private func handleInterruption(_ note: Notification) {
         guard let info = note.userInfo,
               let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-        switch type {
-        case .began:
+        if type == .began {
+            log("interruption began")
             player?.pause()
-        case .ended:
-            let opts = (info[AVAudioSessionInterruptionOptionKey] as? UInt).map {
-                AVAudioSession.InterruptionOptions(rawValue: $0)
-            }
-            if opts?.contains(.shouldResume) ?? true {
-                try? AVAudioSession.sharedInstance().setActive(true)
-                player?.play()
-                lastProgressAt = Date()
-            }
-        @unknown default:
-            break
+        } else {
+            log("interruption ended")
+            try? AVAudioSession.sharedInstance().setActive(true)
+            if playing { player?.play() }
         }
     }
 
     @objc private func handleRouteChange(_ note: Notification) {
-        // 设备切换后如果还在播放态，确保继续出声
-        if playing, player?.rate == 0 {
-            try? AVAudioSession.sharedInstance().setActive(true)
-            player?.play()
-        }
-    }
-
-    @objc private func handleItemFailed(_ note: Notification) {
-        let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription ?? "?"
-        log("item failed: \(err)")
         guard playing else { return }
-        retryCurrent()
+        log("route change")
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if player?.isPlaying == false { player?.play() }
     }
 
-    // MARK: - 轮询服务端（服务端是权威）
+    // MARK: - 定时器
 
-    private func startPolling() {
+    private func startTimers() {
         guard pollTimer == nil else { return }
         pollTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.sync()
         }
-        watchdog = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
-            self?.checkStall()
-        }
-        // 3 秒一次主动检查播放进度：不依赖系统"播放结束"回调
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            self?.tickPlayback()
-        }
-    }
-
-    /// 主动推进播放：播完就取下一段，卡住就重试
-    private func tickPlayback() {
-        guard playing, let p = player, let item = p.currentItem else { return }
-        let rate = p.rate
-        let cur = p.currentTime().seconds
-        let dur = item.duration.seconds
-        let idle = Date().timeIntervalSince(lastProgressAt)
-
-        if rate > 0 {
-            lastProgressAt = Date()
-            return
-        }
-
-        // 已经播到结尾 → 取下一段
-        if dur.isFinite, dur > 0, cur.isFinite, cur >= dur - 0.25 {
-            log("tick ended cur=\(Int(cur)) dur=\(Int(dur))")
-            playNext()
-            return
-        }
-
-        // 没在播也没到结尾：先尝试恢复播放，长时间不动就重试本段
-        if idle > 6 {
-            p.play()
-        }
-        if idle > 20 {
-            log("tick stuck cur=\(Int(cur)) dur=\(Int(dur)) idle=\(Int(idle))")
-            lastProgressAt = Date()
-            retryCurrent()
+        tickTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            self?.tick()
         }
     }
 
@@ -165,10 +112,8 @@ final class XCNativeAudio: NSObject {
         }
     }
 
-    /// 让网页让位（网页那边检测到 window.__xcNativeAudio 就不自己播了）
     private func ensureWebYields() {
-        guard Date().timeIntervalSince(lastFlagAt) > 20 else { return }
-        guard let webView = Self.findWebView() else { return }
+        guard Date().timeIntervalSince(lastFlagAt) > 20, let webView = Self.findWebView() else { return }
         lastFlagAt = Date()
         DispatchQueue.main.async {
             webView.evaluateJavaScript("window.__xcNativeAudio = true;", completionHandler: nil)
@@ -196,14 +141,14 @@ final class XCNativeAudio: NSObject {
             guard let self else { return }
             if code == 401 { self.base = ""; self.token = ""; return }
             let sessions = (obj?["sessions"] as? [[String: Any]]) ?? []
-            self.log("status code=\(code) sessions=\(sessions.count)")
             guard let live = sessions.first, let id = live["id"] as? String else {
+                if self.playing { self.log("no session") }
                 self.stopPlayback()
                 return
             }
             let paused = (live["paused"] as? Bool) ?? false
-            if paused != lastPaused {
-                lastPaused = paused
+            if paused != self.lastPaused {
+                self.lastPaused = paused
                 self.log("paused=\(paused)")
             }
             if paused {
@@ -222,7 +167,7 @@ final class XCNativeAudio: NSObject {
         retryCount = 0
         playing = true
         lastProgressAt = Date()
-        self.log("begin session=\(sessionId)")
+        log("begin \(sessionId.prefix(8))")
         DispatchQueue.main.async {
             self.setupRemoteCommands()
             self.updateNowPlaying()
@@ -231,91 +176,139 @@ final class XCNativeAudio: NSObject {
     }
 
     private func playNext() {
-        guard playing, let sid = currentSession else { return }
+        guard playing, let sid = currentSession, !loading else { return }
+        loading = true
         var body: [String: Any] = [:]
         if let ack = lastItemId { body["ack"] = ack }
         let data = try? JSONSerialization.data(withJSONObject: body)
         request(path: "/api/sessions/\(sid)/next", method: "POST", body: data) { [weak self] code, obj in
-            guard let self, self.playing else { return }
-            if code == 401 { self.base = ""; self.token = ""; return }
-            guard let item = obj?["item"] as? [String: Any],
-                  let path = item["url"] as? String else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.playNext() }
+            guard let self else { return }
+            guard self.playing else { self.loading = false; return }
+            if code == 401 { self.base = ""; self.token = ""; self.loading = false; return }
+            guard let item = obj?["item"] as? [String: Any], let p = item["url"] as? String else {
+                self.loading = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.playNext() }
                 return
             }
             self.lastItemId = item["id"] as? String
-            self.log("next ok code=\(code)")
             self.retryCount = 0
-            let url = path.hasPrefix("http") ? path : self.base + path
-            DispatchQueue.main.async { self.play(url: url) }
+            self.loading = false
+            let url = p.hasPrefix("http") ? p : self.base + p
+            self.log("next ok")
+            self.download(url)
         }
     }
 
-    private func play(url: String) {
+    /// 把整段音频下发到内存再用 AVAudioPlayer 播（不用流式，避免卡死）
+    private func download(_ url: String) {
         guard let u = URL(string: url) else { return }
         currentURL = url
-        let item = AVPlayerItem(url: u)
-        currentItem = item
-        if player == nil {
-            player = AVPlayer(playerItem: item)
-        } else {
-            player?.replaceCurrentItem(with: item)
-        }
-        player?.play()
-        lastProgressAt = Date()
-        self.log("play url=\(url.suffix(36))")
-        updateNowPlaying()
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 20
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            guard let self else { return }
+            guard self.playing else { return }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            guard let data, data.count > 1000, code == 200 || code == 206 else {
+                self.log("download fail code=\(code) err=\(err?.localizedDescription ?? "-")")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.retryOrNext() }
+                return
+            }
+            self.log("downloaded \(data.count)B")
+            DispatchQueue.main.async { self.play(data: data) }
+        }.resume()
     }
 
-    /// 当前段失败：重试 2 次，仍失败就跳过，保证整条链不断
-    private func retryCurrent() {
-        guard playing, let url = currentURL else { return }
-        if retryCount < 2 {
+    private func play(data: Data) {
+        guard playing else { return }
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            let p = try AVAudioPlayer(data: data)
+            p.delegate = self
+            p.prepareToPlay()
+            guard p.play() else {
+                log("play returned false")
+                retryOrNext()
+                return
+            }
+            player = p
+            lastProgressAt = Date()
+            log("play dur=\(Int(p.duration))s")
+            updateNowPlaying()
+        } catch {
+            log("decode error \(error.localizedDescription)")
+            retryOrNext()
+        }
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        log("finish flag=\(flag)")
+        lastProgressAt = Date()
+        playNext()
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        log("decode error \(error?.localizedDescription ?? "-")")
+        retryOrNext()
+    }
+
+    /// 3 秒检查：正常播放就推进计时，未在播且非加载中就恢复或重试
+    private func tick() {
+        guard playing, !loading else { return }
+        if let p = player {
+            if p.isPlaying {
+                lastProgressAt = Date()
+                return
+            }
+            // 已经到结尾但回调没来
+            if p.duration > 0, p.currentTime >= p.duration - 0.2 {
+                log("tick ended")
+                playNext()
+                return
+            }
+            let idle = Date().timeIntervalSince(lastProgressAt)
+            if idle > 8 {
+                try? AVAudioSession.sharedInstance().setActive(true)
+                if !p.play() { log("tick resume fail") }
+            }
+            if idle > 25 {
+                log("tick stuck idle=\(Int(idle))")
+                retryOrNext()
+            }
+        } else {
+            let idle = Date().timeIntervalSince(lastProgressAt)
+            if idle > 8 {
+                log("tick empty idle=\(Int(idle))")
+                playNext()
+            }
+        }
+    }
+
+    private func retryOrNext() {
+        guard playing else { return }
+        if retryCount < 2, let url = currentURL {
             retryCount += 1
-            NSLog("[xc] 重试第 \(retryCount) 次: \(url)")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.play(url: url) }
+            log("retry \(retryCount)")
+            download(url)
         } else {
             retryCount = 0
             playNext()
         }
     }
 
-    /// 看门狗：长时间没有任何进展视为卡死
-    private func checkStall() {
-        guard playing, player != nil else { return }
-        let idle = Date().timeIntervalSince(lastProgressAt)
-        if idle > 45, player?.rate == 0 {
-            NSLog("[xc] 看门狗触发，重新拉取")
-            lastProgressAt = Date()
-            retryCurrent()
-        }
-    }
-
     private func stopPlayback() {
         guard playing || player != nil else { return }
         playing = false
+        loading = false
         currentSession = nil
         lastItemId = nil
         currentURL = nil
-        player?.pause()
+        player?.stop()
         player = nil
-        currentItem = nil
+        log("stop")
         DispatchQueue.main.async {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         }
-    }
-
-    // MARK: - 诊断日志（发到服务端，便于排查播放链路）
-
-    func log(_ msg: String) {
-        guard !base.isEmpty, let url = URL(string: base + "/xc-log") else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = 8
-        let payload: [String: Any] = ["t": Date().timeIntervalSince1970, "msg": String(msg.prefix(300))]
-        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-        URLSession.shared.dataTask(with: req).resume()
     }
 
     // MARK: - 网络
@@ -335,13 +328,20 @@ final class XCNativeAudio: NSObject {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             var obj: [String: Any]?
             if let data { obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] }
-            if code == 200 { self.markProgress() }
             done(code, obj)
         }.resume()
     }
 
-    private func markProgress() {
-        DispatchQueue.main.async { self.lastProgressAt = Date() }
+    func log(_ msg: String) {
+        NSLog("[xc] \(msg)")
+        guard !base.isEmpty, let url = URL(string: base + "/xc-log") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 8
+        let payload: [String: Any] = ["t": Date().timeIntervalSince1970, "msg": String(msg.prefix(280))]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        URLSession.shared.dataTask(with: req).resume()
     }
 
     // MARK: - 锁屏
@@ -351,12 +351,19 @@ final class XCNativeAudio: NSObject {
         remoteConfigured = true
         UIApplication.shared.beginReceivingRemoteControlEvents()
         let c = MPRemoteCommandCenter.shared()
-        c.playCommand.addTarget { [weak self] _ in self?.player?.play(); return .success }
-        c.pauseCommand.addTarget { [weak self] _ in self?.player?.pause(); return .success }
+        c.playCommand.addTarget { [weak self] _ in
+            guard let p = self?.player else { return .commandFailed }
+            try? AVAudioSession.sharedInstance().setActive(true)
+            return p.play() ? .success : .commandFailed
+        }
+        c.pauseCommand.addTarget { [weak self] _ in
+            self?.player?.pause()
+            return .success
+        }
         c.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let p = self?.player else { return .commandFailed }
-            if p.rate == 0 { p.play() } else { p.pause() }
-            return .success
+            if p.isPlaying { p.pause(); return .success }
+            return p.play() ? .success : .commandFailed
         }
     }
 
