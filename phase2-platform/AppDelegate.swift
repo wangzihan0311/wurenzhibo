@@ -21,6 +21,7 @@ final class XCNativeAudio: NSObject {
     private var currentItem: AVPlayerItem?
     private var pollTimer: Timer?
     private var watchdog: Timer?
+    private var progressTimer: Timer?
 
     private var base = ""
     private var token = ""
@@ -33,6 +34,7 @@ final class XCNativeAudio: NSObject {
     private var remoteConfigured = false
     private var lastProgressAt = Date()
     private var lastFlagAt = Date.distantPast
+    private var lastPaused = false
 
     // MARK: - 生命周期
 
@@ -111,6 +113,41 @@ final class XCNativeAudio: NSObject {
         watchdog = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             self?.checkStall()
         }
+        // 3 秒一次主动检查播放进度：不依赖系统"播放结束"回调
+        progressTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            self?.tickPlayback()
+        }
+    }
+
+    /// 主动推进播放：播完就取下一段，卡住就重试
+    private func tickPlayback() {
+        guard playing, let p = player, let item = p.currentItem else { return }
+        let rate = p.rate
+        let cur = p.currentTime().seconds
+        let dur = item.duration.seconds
+        let idle = Date().timeIntervalSince(lastProgressAt)
+
+        if rate > 0 {
+            lastProgressAt = Date()
+            return
+        }
+
+        // 已经播到结尾 → 取下一段
+        if dur.isFinite, dur > 0, cur.isFinite, cur >= dur - 0.25 {
+            log("tick ended cur=\(Int(cur)) dur=\(Int(dur))")
+            playNext()
+            return
+        }
+
+        // 没在播也没到结尾：先尝试恢复播放，长时间不动就重试本段
+        if idle > 6 {
+            p.play()
+        }
+        if idle > 20 {
+            log("tick stuck cur=\(Int(cur)) dur=\(Int(dur)) idle=\(Int(idle))")
+            lastProgressAt = Date()
+            retryCurrent()
+        }
     }
 
     private func sync() {
@@ -164,7 +201,12 @@ final class XCNativeAudio: NSObject {
                 self.stopPlayback()
                 return
             }
-            if (live["paused"] as? Bool) ?? false {
+            let paused = (live["paused"] as? Bool) ?? false
+            if paused != lastPaused {
+                lastPaused = paused
+                self.log("paused=\(paused)")
+            }
+            if paused {
                 self.stopPlayback()
             } else if self.currentSession != id || !self.playing {
                 self.begin(sessionId: id)
