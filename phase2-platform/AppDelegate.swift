@@ -333,8 +333,9 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
 
     /// 空档兜底：2 秒内还没出声就再催一次，并申请后台时间，避免被 iOS 挂起
     private func ensureContinuity() {
-        let bg = UIApplication.shared.beginBackgroundTask(withName: "xc-gap") {
-            UIApplication.shared.endBackgroundTask(bg)
+        var task: UIBackgroundTaskIdentifier = .invalid
+        task = UIApplication.shared.beginBackgroundTask(withName: "xc-gap") {
+            UIApplication.shared.endBackgroundTask(task)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self else { return }
@@ -342,7 +343,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
                 self.log("gap retry")
                 self.playNext()
             }
-            UIApplication.shared.endBackgroundTask(bg)
+            UIApplication.shared.endBackgroundTask(task)
         }
     }
 
