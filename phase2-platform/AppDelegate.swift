@@ -104,6 +104,17 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         }
     }
 
+    /// 从后台回到前台时调用：重新激活音频会话并检查是否还在播
+    func wakeUp() {
+        try? AVAudioSession.sharedInstance().setActive(true)
+        sync()
+        if playing, player?.isPlaying != true, !loading {
+            log("wake resume")
+            playNext()
+            ensureContinuity()
+        }
+    }
+
     private func sync() {
         ensureWebYields()
         if base.isEmpty || token.isEmpty {
@@ -298,6 +309,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     /// 一段播完后的推进：弹幕回复优先插播，否则接预取好的下一段
     private func advance() {
         guard playing else { return }
+        log("advance buf=\(buffered != nil ? 1 : 0) rp=\(replyPending ? 1 : 0)")
         if replyPending {
             if let b = buffered {
                 ackOverride = b.id      // 通知服务端丢掉这段预取的话术
@@ -305,6 +317,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
             }
             log("reply first")
             playNext()
+            ensureContinuity()
             return
         }
         if let b = takeBuffered() {
@@ -314,6 +327,22 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
             play(data: b.data)
         } else {
             playNext()
+            ensureContinuity()
+        }
+    }
+
+    /// 空档兜底：2 秒内还没出声就再催一次，并申请后台时间，避免被 iOS 挂起
+    private func ensureContinuity() {
+        let bg = UIApplication.shared.beginBackgroundTask(withName: "xc-gap") {
+            UIApplication.shared.endBackgroundTask(bg)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self else { return }
+            if self.playing, self.player?.isPlaying != true, !self.loading {
+                self.log("gap retry")
+                self.playNext()
+            }
+            UIApplication.shared.endBackgroundTask(bg)
         }
     }
 
@@ -483,5 +512,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         XCNativeAudio.shared.boot()
         return true
+    }
+
+    // 从后台/锁屏回来：立即对齐一次状态，避免“回来还是没声”
+    func applicationDidBecomeActive(_ application: UIApplication) {
+        XCNativeAudio.shared.wakeUp()
     }
 }
