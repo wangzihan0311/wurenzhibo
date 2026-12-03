@@ -37,6 +37,10 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     private var lastFlagAt = Date.distantPast
     private var lastPaused = false
 
+    /// 预取：当前段播放时，下一段已经下载好放在这里，播完无缝接上
+    private var buffered: (id: String, data: Data)?
+    private var fetching = false
+
     // MARK: - 启动
 
     func boot() {
@@ -199,7 +203,46 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         }
     }
 
-    /// 把整段音频下发到内存再用 AVAudioPlayer 播（不用流式，避免卡死）
+    /// 预取下一段：当前段在播的时候就把下一段拿到内存，消除段间空档
+    private func prefetch() {
+        guard playing, !fetching, buffered == nil, let sid = currentSession else { return }
+        fetching = true
+        var body: [String: Any] = [:]
+        if let ack = lastItemId { body["ack"] = ack }
+        let data = try? JSONSerialization.data(withJSONObject: body)
+        request(path: "/api/sessions/\(sid)/next", method: "POST", body: data) { [weak self] code, obj in
+            guard let self else { return }
+            guard self.playing else { self.fetching = false; return }
+            guard let item = obj?["item"] as? [String: Any],
+                  let p = item["url"] as? String,
+                  let id = item["id"] as? String else {
+                // 内容还没合成好，半秒后再试（此时当前段还在播，不着急）
+                self.fetching = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.prefetch() }
+                return
+            }
+            let url = p.hasPrefix("http") ? p : self.base + p
+            guard let u = URL(string: url) else { self.fetching = false; return }
+            var req = URLRequest(url: u)
+            req.timeoutInterval = 20
+            URLSession.shared.dataTask(with: req) { d, resp, _ in
+                guard let d, d.count > 1000 else {
+                    self.fetching = false
+                    return
+                }
+                self.buffered = (id, d)
+                self.fetching = false
+                self.log("prefetched \(d.count)B")
+            }.resume()
+        }
+    }
+
+    /// 预取队列是否就绪
+    private func takeBuffered() -> (String, Data)? {
+        guard let b = buffered else { return nil }
+        buffered = nil
+        return b
+    }
     private func download(_ url: String) {
         guard let u = URL(string: url) else { return }
         currentURL = url
@@ -235,6 +278,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
             lastProgressAt = Date()
             log("play dur=\(Int(p.duration))s")
             updateNowPlaying()
+            prefetch()
         } catch {
             log("decode error \(error.localizedDescription)")
             retryOrNext()
@@ -242,9 +286,17 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        log("finish flag=\(flag)")
         lastProgressAt = Date()
-        playNext()
+        // 预取命中：立刻接上，段间几乎无空档
+        if let b = takeBuffered() {
+            lastItemId = b.id
+            retryCount = 0
+            log("finish→buffered")
+            play(data: b.data)
+        } else {
+            log("finish flag=\(flag) (no buffer)")
+            playNext()
+        }
     }
 
     func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
@@ -263,7 +315,13 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
             // 已经到结尾但回调没来
             if p.duration > 0, p.currentTime >= p.duration - 0.2 {
                 log("tick ended")
-                playNext()
+                if let b = takeBuffered() {
+                    lastItemId = b.id
+                    retryCount = 0
+                    play(data: b.data)
+                } else {
+                    playNext()
+                }
                 return
             }
             let idle = Date().timeIntervalSince(lastProgressAt)
@@ -300,6 +358,8 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         guard playing || player != nil else { return }
         playing = false
         loading = false
+        buffered = nil
+        fetching = false
         currentSession = nil
         lastItemId = nil
         currentURL = nil
