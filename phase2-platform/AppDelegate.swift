@@ -38,7 +38,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     private var lastPaused = false
 
     /// 预取：当前段播放时，下一段已经下载好放在这里，播完无缝接上
-    private var buffered: (id: String, data: Data)?
+    private var buffered: (id: String, data: Data, kind: String)?
     private var fetching = false
     /// 服务端是否有待播的弹幕回复；有就丢掉预取的话术，优先插播回复
     private var replyPending = false
@@ -246,7 +246,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
                     self.fetching = false
                     return
                 }
-                self.buffered = (id, d)
+                self.buffered = (id, d, (item["kind"] as? String) ?? "script")
                 self.fetching = false
                 self.log("prefetched \(d.count)B")
             }.resume()
@@ -254,7 +254,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     }
 
     /// 预取队列是否就绪
-    private func takeBuffered() -> (id: String, data: Data)? {
+    private func takeBuffered() -> (id: String, data: Data, kind: String)? {
         guard let b = buffered else { return nil }
         buffered = nil
         return b
@@ -310,7 +310,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     private func advance() {
         guard playing else { return }
         log("advance buf=\(buffered != nil ? 1 : 0) rp=\(replyPending ? 1 : 0)")
-        if replyPending {
+        if replyPending, buffered?.kind != "reply" {
             if let b = buffered {
                 ackOverride = b.id      // 通知服务端丢掉这段预取的话术
                 buffered = nil
@@ -328,6 +328,18 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         } else {
             playNext()
             ensureContinuity()
+        }
+    }
+
+    /// 段尾刷新"有没有待播回复"（只读状态，不消耗队列）
+    private func refreshReplyPending() {
+        guard !loading, !fetching else { return }
+        request(path: "/api/status", method: "GET", body: nil) { [weak self] code, obj in
+            guard let self, code == 200 else { return }
+            let sessions = (obj?["sessions"] as? [[String: Any]]) ?? []
+            if let live = sessions.first {
+                self.replyPending = (live["replyPending"] as? Bool) ?? false
+            }
         }
     }
 
@@ -358,10 +370,12 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         if let p = player {
             if p.isPlaying {
                 lastProgressAt = Date()
+                // 一段快播完时刷新一次"有没有待播回复"，避免用 5 秒前的旧状态做判断
+                if p.duration > 0, p.currentTime >= p.duration - 3.0 { refreshReplyPending() }
                 return
             }
             // 已经到结尾但回调没来
-            if p.duration > 0, p.currentTime >= p.duration - 0.2 {
+            if p.duration > 0, p.currentTime >= p.duration - 0.03 {
                 log("tick ended")
                 advance()
                 return
