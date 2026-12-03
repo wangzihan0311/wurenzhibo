@@ -40,6 +40,9 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     /// 预取：当前段播放时，下一段已经下载好放在这里，播完无缝接上
     private var buffered: (id: String, data: Data)?
     private var fetching = false
+    /// 服务端是否有待播的弹幕回复；有就丢掉预取的话术，优先插播回复
+    private var replyPending = false
+    private var ackOverride: String?
 
     // MARK: - 启动
 
@@ -151,6 +154,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
                 return
             }
             let paused = (live["paused"] as? Bool) ?? false
+            self.replyPending = (live["replyPending"] as? Bool) ?? false
             if paused != self.lastPaused {
                 self.lastPaused = paused
                 self.log("paused=\(paused)")
@@ -183,7 +187,8 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         guard playing, let sid = currentSession, !loading else { return }
         loading = true
         var body: [String: Any] = [:]
-        if let ack = lastItemId { body["ack"] = ack }
+        if let ack = ackOverride ?? lastItemId { body["ack"] = ack }
+        ackOverride = nil
         let data = try? JSONSerialization.data(withJSONObject: body)
         request(path: "/api/sessions/\(sid)/next", method: "POST", body: data) { [weak self] code, obj in
             guard let self else { return }
@@ -287,14 +292,27 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         lastProgressAt = Date()
-        // 预取命中：立刻接上，段间几乎无空档
+        advance()
+    }
+
+    /// 一段播完后的推进：弹幕回复优先插播，否则接预取好的下一段
+    private func advance() {
+        guard playing else { return }
+        if replyPending {
+            if let b = buffered {
+                ackOverride = b.id      // 通知服务端丢掉这段预取的话术
+                buffered = nil
+            }
+            log("reply first")
+            playNext()
+            return
+        }
         if let b = takeBuffered() {
             lastItemId = b.id
             retryCount = 0
             log("finish→buffered")
             play(data: b.data)
         } else {
-            log("finish flag=\(flag) (no buffer)")
             playNext()
         }
     }
@@ -315,13 +333,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
             // 已经到结尾但回调没来
             if p.duration > 0, p.currentTime >= p.duration - 0.2 {
                 log("tick ended")
-                if let b = takeBuffered() {
-                    lastItemId = b.id
-                    retryCount = 0
-                    play(data: b.data)
-                } else {
-                    playNext()
-                }
+                advance()
                 return
             }
             let idle = Date().timeIntervalSince(lastProgressAt)
