@@ -28,6 +28,10 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     private var currentSession: String?
     private var lastItemId: String?
     private var currentURL: String?
+    private var currentItemId: String?
+    private var currentItemKind = "script"
+    private var advanceInProgress = false
+    private var currentItemGeneration = 0
 
     private var playing = false
     private var loading = false
@@ -38,11 +42,13 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     private var lastPaused = false
 
     /// 预取：当前段播放时，下一段已经下载好放在这里，播完无缝接上
-    private var buffered: (id: String, data: Data, kind: String)?
+
     private var fetching = false
     /// 服务端是否有待播的弹幕回复；有就丢掉预取的话术，优先插播回复
     private var replyPending = false
-    private var ackOverride: String?
+    private var replyStatusInFlight = false
+    private var lastReplyStatusAt = Date.distantPast
+
 
     // MARK: - 启动
 
@@ -158,23 +164,28 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         request(path: "/api/status", method: "GET", body: nil) { [weak self] code, obj in
             guard let self else { return }
             if code == 401 { self.base = ""; self.token = ""; return }
-            let sessions = (obj?["sessions"] as? [[String: Any]]) ?? []
-            guard let live = sessions.first, let id = live["id"] as? String else {
-                if self.playing { self.log("no session") }
-                self.stopPlayback()
-                return
-            }
-            let paused = (live["paused"] as? Bool) ?? false
-            self.replyPending = (live["replyPending"] as? Bool) ?? false
-            if paused != self.lastPaused {
-                self.lastPaused = paused
-                self.log("paused=\(paused)")
-            }
-            if paused {
-                self.stopPlayback()
-            } else if self.currentSession != id || !self.playing {
-                self.begin(sessionId: id)
-            }
+            self.applyStatus(code: code, obj: obj)
+        }
+    }
+
+    private func applyStatus(code: Int, obj: [String: Any]?) {
+        guard code == 200 else { return }
+        let sessions = (obj?["sessions"] as? [[String: Any]]) ?? []
+        guard let live = sessions.first, let id = live["id"] as? String else {
+            if playing { log("no session") }
+            stopPlayback()
+            return
+        }
+        let paused = (live["paused"] as? Bool) ?? false
+        replyPending = (live["replyPending"] as? Bool) ?? false
+        if paused != lastPaused {
+            lastPaused = paused
+            log("paused=\(paused)")
+        }
+        if paused {
+            stopPlayback()
+        } else if currentSession != id || !playing {
+            begin(sessionId: id)
         }
     }
 
@@ -183,6 +194,11 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     private func begin(sessionId: String) {
         currentSession = sessionId
         lastItemId = nil
+        currentItemId = nil
+        currentItemKind = "script"
+        advanceInProgress = false
+        fetching = false
+        loading = false
         retryCount = 0
         playing = true
         lastProgressAt = Date()
@@ -198,68 +214,40 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         guard playing, let sid = currentSession, !loading else { return }
         loading = true
         var body: [String: Any] = [:]
-        if let ack = ackOverride ?? lastItemId { body["ack"] = ack }
-        ackOverride = nil
+        if let ack = lastItemId { body["ack"] = ack }
         let data = try? JSONSerialization.data(withJSONObject: body)
         request(path: "/api/sessions/\(sid)/next", method: "POST", body: data) { [weak self] code, obj in
             guard let self else { return }
             guard self.playing else { self.loading = false; return }
             if code == 401 { self.base = ""; self.token = ""; self.loading = false; return }
-            guard let item = obj?["item"] as? [String: Any], let p = item["url"] as? String else {
+            guard let item = obj?["item"] as? [String: Any],
+                  let p = item["url"] as? String,
+                  let id = item["id"] as? String else {
                 self.loading = false
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.playNext() }
                 return
             }
-            self.lastItemId = item["id"] as? String
-            self.retryCount = 0
             self.loading = false
+            self.retryCount = 0
             let url = p.hasPrefix("http") ? p : self.base + p
-            self.log("next ok")
-            self.download(url)
+            self.log("next id=\(id.prefix(8)) kind=\(item["kind"] as? String ?? "?")")
+            self.download(url, itemId: id, kind: (item["kind"] as? String) ?? "script")
         }
     }
 
-    /// 预取下一段：当前段在播的时候就把下一段拿到内存，消除段间空档
+    /// 预取只用于"提醒服务端提前合成下一段"，客户端不再自己存一份。
+    /// 之前客户端也缓存一份，和服务端的预取槽形成两套状态，ack 指针会错位（重复播/跳段/长时间空闲）。
     private func prefetch() {
-        guard playing, !fetching, buffered == nil, let sid = currentSession else { return }
+        guard playing, !fetching, let sid = currentSession else { return }
         fetching = true
-        var body: [String: Any] = [:]
-        if let ack = lastItemId { body["ack"] = ack }
-        let data = try? JSONSerialization.data(withJSONObject: body)
-        request(path: "/api/sessions/\(sid)/next", method: "POST", body: data) { [weak self] code, obj in
+        request(path: "/api/sessions/\(sid)/prefetch", method: "POST", body: Data("{}".utf8)) { [weak self] code, obj in
             guard let self else { return }
-            guard self.playing else { self.fetching = false; return }
-            guard let item = obj?["item"] as? [String: Any],
-                  let p = item["url"] as? String,
-                  let id = item["id"] as? String else {
-                // 内容还没合成好，半秒后再试（此时当前段还在播，不着急）
-                self.fetching = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.prefetch() }
-                return
-            }
-            let url = p.hasPrefix("http") ? p : self.base + p
-            guard let u = URL(string: url) else { self.fetching = false; return }
-            var req = URLRequest(url: u)
-            req.timeoutInterval = 20
-            URLSession.shared.dataTask(with: req) { d, resp, _ in
-                guard let d, d.count > 1000 else {
-                    self.fetching = false
-                    return
-                }
-                self.buffered = (id, d, (item["kind"] as? String) ?? "script")
-                self.fetching = false
-                self.log("prefetched \(d.count)B")
-            }.resume()
+            self.fetching = false
+            let kind = (obj?["item"] as? [String: Any])?["kind"] as? String ?? "-"
+            self.log("lookahead code=\(code) kind=\(kind)")
         }
     }
-
-    /// 预取队列是否就绪
-    private func takeBuffered() -> (id: String, data: Data, kind: String)? {
-        guard let b = buffered else { return nil }
-        buffered = nil
-        return b
-    }
-    private func download(_ url: String) {
+    private func download(_ url: String, itemId: String, kind: String) {
         guard let u = URL(string: url) else { return }
         currentURL = url
         var req = URLRequest(url: u)
@@ -273,12 +261,12 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.retryOrNext() }
                 return
             }
-            self.log("downloaded \(data.count)B")
-            DispatchQueue.main.async { self.play(data: data) }
+            self.log("downloaded id=\(itemId.prefix(8)) bytes=\(data.count)")
+            DispatchQueue.main.async { self.play(data: data, itemId: itemId, kind: kind) }
         }.resume()
     }
 
-    private func play(data: Data) {
+    private func play(data: Data, itemId: String, kind: String) {
         guard playing else { return }
         do {
             try AVAudioSession.sharedInstance().setActive(true)
@@ -286,17 +274,21 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
             p.delegate = self
             p.prepareToPlay()
             guard p.play() else {
-                log("play returned false")
+                log("play returned false id=\(itemId.prefix(8))")
                 retryOrNext()
                 return
             }
             player = p
+            currentItemId = itemId
+            currentItemKind = kind
+            currentItemGeneration += 1
+            advanceInProgress = false
             lastProgressAt = Date()
-            log("play dur=\(Int(p.duration))s")
+            log("play id=\(itemId.prefix(8)) kind=\(kind) dur=\(Int(p.duration))s")
             updateNowPlaying()
             prefetch()
         } catch {
-            log("decode error \(error.localizedDescription)")
+            log("decode error id=\(itemId.prefix(8)) \(error.localizedDescription)")
             retryOrNext()
         }
     }
@@ -306,40 +298,31 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         advance()
     }
 
-    /// 一段播完后的推进：弹幕回复优先插播，否则接预取好的下一段
+    /// 一段播完后的推进。服务端自己会优先返回待播的弹幕回复，客户端只管 ack + 取下一段。
     private func advance() {
-        guard playing else { return }
-        log("advance buf=\(buffered != nil ? 1 : 0) rp=\(replyPending ? 1 : 0)")
-        if replyPending, buffered?.kind != "reply" {
-            if let b = buffered {
-                ackOverride = b.id      // 通知服务端丢掉这段预取的话术
-                buffered = nil
-            }
-            log("reply first")
-            playNext()
-            ensureContinuity()
-            return
-        }
-        if let b = takeBuffered() {
-            lastItemId = b.id
-            retryCount = 0
-            log("finish→buffered")
-            play(data: b.data)
-        } else {
-            playNext()
-            ensureContinuity()
-        }
+        guard playing, !advanceInProgress else { return }
+        advanceInProgress = true
+        if let id = currentItemId { lastItemId = id }
+        log("advance ack=\((currentItemId ?? "-").prefix(8)) kind=\(currentItemKind) rp=\(replyPending ? 1 : 0)")
+        retryCount = 0
+        playNext()
+        ensureContinuity()
     }
 
     /// 段尾刷新"有没有待播回复"（只读状态，不消耗队列）
     private func refreshReplyPending() {
-        guard !loading, !fetching else { return }
+        let now = Date()
+        guard playing, !replyStatusInFlight,
+              now.timeIntervalSince(lastReplyStatusAt) > 1.0 else { return }
+        replyStatusInFlight = true
+        lastReplyStatusAt = now
         request(path: "/api/status", method: "GET", body: nil) { [weak self] code, obj in
-            guard let self, code == 200 else { return }
+            guard let self else { return }
+            self.replyStatusInFlight = false
+            guard code == 200 else { return }
             let sessions = (obj?["sessions"] as? [[String: Any]]) ?? []
-            if let live = sessions.first {
-                self.replyPending = (live["replyPending"] as? Bool) ?? false
-            }
+            guard let live = sessions.first, live["id"] as? String == self.currentSession else { return }
+            self.replyPending = (live["replyPending"] as? Bool) ?? false
         }
     }
 
@@ -400,10 +383,11 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
 
     private func retryOrNext() {
         guard playing else { return }
+        advanceInProgress = false
         if retryCount < 2, let url = currentURL {
             retryCount += 1
             log("retry \(retryCount)")
-            download(url)
+            download(url, itemId: currentItemId ?? "", kind: currentItemKind)
         } else {
             retryCount = 0
             playNext()
@@ -414,11 +398,13 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         guard playing || player != nil else { return }
         playing = false
         loading = false
-        buffered = nil
         fetching = false
         currentSession = nil
         lastItemId = nil
+        currentItemId = nil
+        currentItemKind = "script"
         currentURL = nil
+        advanceInProgress = false
         player?.stop()
         player = nil
         log("stop")
