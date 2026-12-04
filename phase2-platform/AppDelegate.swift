@@ -31,6 +31,12 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     private var currentItemId: String?
     private var currentItemKind = "script"
     private var advanceInProgress = false
+    /// 中途插话：暂停当前句 → 播回复 → 原样续上
+    private var interjecting = false
+    private var pausedPlayer: AVAudioPlayer?
+    private var pausedItemId: String?
+    private var pausedItemKind = "script"
+    private var interjectTimer: Timer?
     private var loadingSince: Date?
     private var currentItemGeneration = 0
 
@@ -108,6 +114,10 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         }
         tickTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             self?.tick()
+        }
+        // 1.5 秒查一次"有没有可以插播的回复"：比段长快得多，接近真人反应
+        interjectTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.checkInterject()
         }
     }
 
@@ -299,12 +309,17 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         lastProgressAt = Date()
+        // 插话播完了：回到刚才被打断的那句，而不是取下一段
+        if interjecting {
+            resumeAfterInterject()
+            return
+        }
         advance()
     }
 
     /// 一段播完后的推进。服务端自己会优先返回待播的弹幕回复，客户端只管 ack + 取下一段。
     private func advance() {
-        guard playing, !advanceInProgress else { return }
+        guard playing, !advanceInProgress, !interjecting else { return }
         advanceInProgress = true
         // 闸门兜底：playNext 可能因为 loading 早退，不能在闸门里永久卡住
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
@@ -316,6 +331,53 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         retryCount = 0
         playNext()
         ensureContinuity()
+    }
+
+    /// 插话检查：每 1.5 秒问一次服务端有没有已合成好的回复。
+    /// 有就把当前这句暂停、播回复，播完原样续上——像真人被打断后接着讲。
+    private func checkInterject() {
+        guard playing, !interjecting, replyPending, !loading,
+              let sid = currentSession, let p = player, p.isPlaying else { return }
+        var body: [String: Any] = [:]
+        let data = try? JSONSerialization.data(withJSONObject: body)
+        request(path: "/api/sessions/\(sid)/interject", method: "POST", body: data) { [weak self] code, obj in
+            guard let self, code == 200 else { return }
+            guard let item = obj?["item"] as? [String: Any],
+                  let url = item["url"] as? String,
+                  let id = item["id"] as? String else { return }
+            DispatchQueue.main.async {
+                guard self.playing, !self.interjecting, let cur = self.player, cur.isPlaying else { return }
+                self.pausedPlayer = cur
+                self.pausedItemId = self.currentItemId
+                self.pausedItemKind = self.currentItemKind
+                cur.pause()
+                self.interjecting = true
+                self.log("interject begin")
+                // 5 秒内没播起来就放弃插话，继续原句，避免卡住
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
+                    if self.interjecting, self.player?.isPlaying != true {
+                        self.log("interject timeout, resume")
+                        self.resumeAfterInterject()
+                    }
+                }
+                let full = url.hasPrefix("http") ? url : self.base + url
+                self.download(full, itemId: id, kind: "reply")
+            }
+        }
+    }
+
+    /// 插话结束：把暂停的那句接回去
+    private func resumeAfterInterject() {
+        interjecting = false
+        guard let paused = pausedPlayer else { return }
+        player = paused
+        currentItemId = pausedItemId
+        currentItemKind = pausedItemKind
+        pausedPlayer = nil
+        lastProgressAt = Date()
+        try? AVAudioSession.sharedInstance().setActive(true)
+        paused.play()
+        log("resume script")
     }
 
     /// 段尾刷新"有没有待播回复"（只读状态，不消耗队列）
@@ -343,7 +405,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self else { return }
-            if self.playing, self.player?.isPlaying != true, !self.loading {
+            if self.playing, !self.interjecting, self.player?.isPlaying != true, !self.loading {
                 self.log("gap retry")
                 self.playNext()
             }
@@ -425,6 +487,10 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         currentItemKind = "script"
         currentURL = nil
         advanceInProgress = false
+        interjecting = false
+        pausedPlayer?.stop()
+        pausedPlayer = nil
+        pausedItemId = nil
         player?.stop()
         player = nil
         log("stop")
