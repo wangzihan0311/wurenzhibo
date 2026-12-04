@@ -31,6 +31,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     private var currentItemId: String?
     private var currentItemKind = "script"
     private var advanceInProgress = false
+    private var loadingSince: Date?
     private var currentItemGeneration = 0
 
     private var playing = false
@@ -213,21 +214,24 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     private func playNext() {
         guard playing, let sid = currentSession, !loading else { return }
         loading = true
+        loadingSince = Date()
         var body: [String: Any] = [:]
         if let ack = lastItemId { body["ack"] = ack }
         let data = try? JSONSerialization.data(withJSONObject: body)
         request(path: "/api/sessions/\(sid)/next", method: "POST", body: data) { [weak self] code, obj in
             guard let self else { return }
-            guard self.playing else { self.loading = false; return }
-            if code == 401 { self.base = ""; self.token = ""; self.loading = false; return }
+            guard self.playing else { self.loading = false; self.loadingSince = nil; return }
+            if code == 401 { self.base = ""; self.token = ""; self.loading = false; self.loadingSince = nil; return }
             guard let item = obj?["item"] as? [String: Any],
                   let p = item["url"] as? String,
                   let id = item["id"] as? String else {
                 self.loading = false
+                self.loadingSince = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.playNext() }
                 return
             }
             self.loading = false
+            self.loadingSince = nil
             self.retryCount = 0
             let url = p.hasPrefix("http") ? p : self.base + p
             self.log("next id=\(id.prefix(8)) kind=\(item["kind"] as? String ?? "?")")
@@ -302,6 +306,11 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     private func advance() {
         guard playing, !advanceInProgress else { return }
         advanceInProgress = true
+        // 闸门兜底：playNext 可能因为 loading 早退，不能在闸门里永久卡住
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            guard let self else { return }
+            if self.advanceInProgress { self.advanceInProgress = false }
+        }
         if let id = currentItemId { lastItemId = id }
         log("advance ack=\((currentItemId ?? "-").prefix(8)) kind=\(currentItemKind) rp=\(replyPending ? 1 : 0)")
         retryCount = 0
@@ -349,7 +358,18 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
 
     /// 3 秒检查：正常播放就推进计时，未在播且非加载中就恢复或重试
     private func tick() {
-        guard playing, !loading else { return }
+        guard playing else { return }
+        // loading 卡住（请求既不成功也不回调）也要能自愈，否则整条播放链会静默停摆
+        if loading {
+            if let since = loadingSince, Date().timeIntervalSince(since) > 20 {
+                log("loading timeout")
+                loading = false
+                loadingSince = nil
+                advanceInProgress = false
+                playNext()
+            }
+            return
+        }
         if let p = player {
             if p.isPlaying {
                 lastProgressAt = Date()
