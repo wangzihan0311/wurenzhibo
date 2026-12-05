@@ -311,7 +311,15 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         lastProgressAt = Date()
         // 插话播完了：回到刚才被打断的那句，而不是取下一段
         if interjecting {
-            resumeAfterInterject()
+            // 被打断的这句不再续读：直接确认掉它，进入下一段话术。
+            interjecting = false
+            if let id = pausedItemId { lastItemId = id }
+            pausedPlayer?.stop()
+            pausedPlayer = nil
+            pausedItemId = nil
+            log("skip interrupted segment")
+            playNext()
+            ensureContinuity()
             return
         }
         advance()
@@ -340,7 +348,8 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
         // 听起来就是"回复弹幕时把话术最后半句吃掉"。
         guard playing, !interjecting, replyPending, !loading,
               let sid = currentSession, let p = player, p.isPlaying else { return }
-        if p.duration > 0, p.currentTime < p.duration - 1.0 { return }
+        // 只在段末 0.25 秒内交接：再早就会把这句话的尾巴切掉（"读不全"的来源）
+        if p.duration > 0, p.currentTime < p.duration - 0.25 { return }
         var body: [String: Any] = [:]
         let data = try? JSONSerialization.data(withJSONObject: body)
         request(path: "/api/sessions/\(sid)/interject", method: "POST", body: data) { [weak self] code, obj in
@@ -442,8 +451,8 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
                 if p.duration > 0, p.currentTime >= p.duration - 3.0 { refreshReplyPending() }
                 return
             }
-            // 已经到结尾但回调没来
-            if p.duration > 0, p.currentTime >= p.duration - 0.03 {
+            // 已经停下来了（回调没来）才推进；播放中不要去抢结尾那一下，否则会切掉尾音
+            if p.duration > 0, p.currentTime >= p.duration - 0.05 {
                 log("tick ended")
                 advance()
                 return
