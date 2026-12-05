@@ -60,6 +60,7 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     // MARK: - 启动
 
     func boot() {
+        log("boot build=v18")
         configureSession()
         observeSystemEvents()
         startTimers()
@@ -327,7 +328,8 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
 
     /// 一段播完后的推进。服务端自己会优先返回待播的弹幕回复，客户端只管 ack + 取下一段。
     private func advance() {
-        guard playing, !advanceInProgress, !interjecting else { return }
+        // 播放中绝不推进：这是"话术被切断"的最后一道防线
+        guard playing, !advanceInProgress, !interjecting, player?.isPlaying != true else { return }
         advanceInProgress = true
         // 闸门兜底：playNext 可能因为 loading 早退，不能在闸门里永久卡住
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
@@ -451,8 +453,9 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
                 if p.duration > 0, p.currentTime >= p.duration - 3.0 { refreshReplyPending() }
                 return
             }
-            // 已经停下来了（回调没来）才推进；播放中不要去抢结尾那一下，否则会切掉尾音
-            if p.duration > 0, p.currentTime >= p.duration - 0.05 {
+            // 只有"确实已经不在播"才推进。VBR 音频的 duration 会偏短，
+            // 播放中按 duration 判断会提前跳段——这正是"话术被切断"的最后一处来源。
+            if !p.isPlaying, p.duration > 0, p.currentTime >= p.duration - 0.05 {
                 log("tick ended")
                 advance()
                 return
