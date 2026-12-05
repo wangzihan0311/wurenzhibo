@@ -336,8 +336,11 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     /// 插话检查：每 1.5 秒问一次服务端有没有已合成好的回复。
     /// 有就把当前这句暂停、播回复，播完原样续上——像真人被打断后接着讲。
     private func checkInterject() {
+        // 只在"这句话快说完了"时才插话：中途切断会把句子尾巴切掉，
+        // 听起来就是"回复弹幕时把话术最后半句吃掉"。
         guard playing, !interjecting, replyPending, !loading,
               let sid = currentSession, let p = player, p.isPlaying else { return }
+        if p.duration > 0, p.currentTime < p.duration - 1.0 { return }
         var body: [String: Any] = [:]
         let data = try? JSONSerialization.data(withJSONObject: body)
         request(path: "/api/sessions/\(sid)/interject", method: "POST", body: data) { [weak self] code, obj in
