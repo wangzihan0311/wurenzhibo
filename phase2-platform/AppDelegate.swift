@@ -116,9 +116,8 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
             self?.tick()
         }
         // 1.5 秒查一次"有没有可以插播的回复"：比段长快得多，接近真人反应
-        interjectTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            self?.checkInterject()
-        }
+        // 不再做"中途插话"：VBR 音频的 duration 不准，按剩余时长判断会提前切断段落尾巴。
+        // 现在一律在段落自然播完后交接（服务端把段落切短到 28 字左右，等待感依然很小）。
     }
 
     /// 从后台回到前台时调用：重新激活音频会话并检查是否还在播
@@ -283,7 +282,8 @@ final class XCNativeAudio: NSObject, AVAudioPlayerDelegate {
     private func play(data: Data, itemId: String, kind: String) {
         guard playing else { return }
         do {
-            try AVAudioSession.sharedInstance().setActive(true)
+            let session = AVAudioSession.sharedInstance()
+            if !session.isOtherAudioPlaying { try? session.setActive(true) }
             let p = try AVAudioPlayer(data: data)
             p.delegate = self
             p.prepareToPlay()
